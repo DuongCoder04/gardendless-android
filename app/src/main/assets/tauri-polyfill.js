@@ -358,7 +358,6 @@ window.isTauri = true;
                 save: function (options) {
                     let name = (options && options.defaultPath) || 'download.json';
                     name = String(name).split(/[\\/]/).pop();
-                    console.log('[Polyfill] dialog.save ->', name);
                     return Promise.resolve(EXPORT_PREFIX + encodeURIComponent(name));
                 }
             },
@@ -369,7 +368,6 @@ window.isTauri = true;
                     // 命中导出占位路径：不写 mock 存储，转交原生弹系统保存对话框
                     if (typeof path === 'string' && path.indexOf(EXPORT_PREFIX) === 0) {
                         const name = decodeURIComponent(path.slice(EXPORT_PREFIX.length));
-                        console.log('[Polyfill] writeTextFile -> export:', name);
                         try {
                             window.GardendlessBridge.exportText(name, String(content));
                         } catch (e) {

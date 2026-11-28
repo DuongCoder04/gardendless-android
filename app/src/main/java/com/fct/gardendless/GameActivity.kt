@@ -159,6 +159,15 @@ class GameActivity : AppCompatActivity() {
 
     private val FILE_CHOOSER_RESULT_CODE = 101
     private val EXPORT_SAVE_RESULT_CODE = 102
+    private val PICK_FILE_RESULT_CODE = 103
+    private val PICK_DIR_RESULT_CODE = 104
+
+    // ── SAF 选择会话（gp-next 的 dialog|open）──
+    // 选中内容不复制到应用目录：把 URI 登记为一个虚拟路径 "gd-pick/<id>"，
+    // 后续 fs 读请求由已有通路转成 ContentResolver 读取（详见 pickDocumentOf）。
+    private val pickUris = mutableMapOf<String, Uri>()
+    private val pickIsDirectory = mutableMapOf<String, Boolean>()
+    private var pendingPickId: String? = null
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
 
@@ -173,6 +182,9 @@ class GameActivity : AppCompatActivity() {
     private companion object {
         const val PREF_FULLSCREEN = "webview_fullscreen"
         const val TAG = "Gardendless"
+        /** SAF 选择结果的虚拟路径前缀，与 gdnext-shim.js 的 isPickPath 对应 */
+        const val PICK_PREFIX = "gd-pick"
+
         const val TAURI_POLYFILL_ASSET = "tauri-polyfill.js"
         const val SHIM_ASSET = "gdnext-shim.js"
         const val GP_NEXT_DIR_NAME = "gp-next"
@@ -290,9 +302,16 @@ class GameActivity : AppCompatActivity() {
                 @JavascriptInterface
                 fun appDataRoot(): String = filesDir.absolutePath
 
+                /** plugin:dialog|open：弹出系统文件/目录选择器，选完后经 __gdOnPicked 回调 */
+                @JavascriptInterface
+                fun pickPath(directory: Boolean, multiple: Boolean, id: String) {
+                    webView.post { startPick(directory, id) }
+                }
+
                 /** plugin:fs|read_dir：返回 [{name, isFile, isDirectory, isSymlink}] 形式的 JSON */
                 @JavascriptInterface
-                fun fsReadDir(rel: String): String = gpNextReadDir(rel)
+                fun fsReadDir(rel: String): String =
+                    if (isPickPath(rel)) pickReadDirJson(rel) else gpNextReadDir(rel)
 
                 /**
                  * plugin:fs|stat 与 plugin:fs|lstat。
@@ -300,7 +319,8 @@ class GameActivity : AppCompatActivity() {
                  * 因此路径不存在时返回 null 交由调用方转成 reject，其余字段不可缺失。
                  */
                 @JavascriptInterface
-                fun fsStat(rel: String): String? = gpNextStatJson(rel)
+                fun fsStat(rel: String): String? =
+                    if (isPickPath(rel)) pickStatJson(rel) else gpNextStatJson(rel)
 
                 /** plugin:fs|rename（新版 dist-js 新增的命令） */
                 @JavascriptInterface
@@ -312,7 +332,8 @@ class GameActivity : AppCompatActivity() {
 
                 /** plugin:fs|exists */
                 @JavascriptInterface
-                fun fsExists(rel: String): Boolean = gpNextFile(rel).exists()
+                fun fsExists(rel: String): Boolean =
+                    if (isPickPath(rel)) pickEntryOf(rel) != null else gpNextFile(rel).exists()
 
                 /** plugin:fs|mkdir */
                 @JavascriptInterface
@@ -339,7 +360,6 @@ class GameActivity : AppCompatActivity() {
                  */
                 @JavascriptInterface
                 fun exportText(name: String, content: String) {
-                    Log.e(TAG, "[export] exportText name=$name len=${content.length}")
                     webView.post {
                         beginExportSave(content.toByteArray(Charsets.UTF_8), name, "application/json")
                     }
@@ -415,6 +435,13 @@ class GameActivity : AppCompatActivity() {
                     view: WebView,
                     request: WebResourceRequest
                 ): WebResourceResponse? {
+                    // SAF 选中的内容：不像游戏资源那样落到 filesDir，
+                    // 由 ContentResolver 直接流式返回
+                    val pickPath = request.url.path
+                    if (pickPath != null && pickPath.startsWith("/$PICK_PREFIX/")) {
+                        return openPickResource(pickPath)
+                    }
+
                     // 交由 AssetLoader 解析（游戏资源与 /gp-next/ 虚拟路径）
                     val response = assetLoader.shouldInterceptRequest(request.url) ?: return null
 
@@ -425,7 +452,6 @@ class GameActivity : AppCompatActivity() {
 
                     val html = response.data?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
                         ?: return response
-                    Log.e(TAG, "[inject] index.html len=${html.length} injectedLen=${injectedPageJs.length}")
                     val injected = injectIntoHead(html, "<script>\n$injectedPageJs\n</script>")
                     return WebResourceResponse(
                         response.mimeType ?: "text/html", "UTF-8", injected.byteInputStream()
@@ -461,11 +487,6 @@ class GameActivity : AppCompatActivity() {
                         this@GameActivity.filePathCallback = null
                         return false
                     }
-                    return true
-                }
-
-                override fun onConsoleMessage(message: ConsoleMessage): Boolean {
-                    Log.e("WebViewJS", message.message())
                     return true
                 }
 
@@ -612,6 +633,8 @@ class GameActivity : AppCompatActivity() {
                 val uri = data?.data
                 if (bytes != null && uri != null) saveExportTo(uri, bytes)
             }
+            PICK_FILE_RESULT_CODE -> handlePickResult(directory = false, data = data)
+            PICK_DIR_RESULT_CODE -> handlePickResult(directory = true, data = data)
         }
     }
 
@@ -716,6 +739,211 @@ class GameActivity : AppCompatActivity() {
     // ── gp-next 数据目录 I/O ──
     // 以下方法的调用方是 assets/gdnext-shim.js：它把游戏发出的 plugin:fs|* 命令路由到这里。
     // 传入的路径为相对 AppData 的路径，例如 gp-next\packs\Foo\pack.json。
+
+    // ── SAF 选择（gd-pick/<id> 虚拟路径）────────────────────────────
+
+    private fun startPick(directory: Boolean, id: String) {
+        pendingPickId = id
+        val intent = if (directory) {
+            Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                )
+            }
+        } else {
+            Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                // 不按扩展名过滤：不同 provider 对 zip 的 MIME 判定不一致，过窄会选不到文件
+                type = "*/*"
+                addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                )
+            }
+        }
+        startActivityForResult(intent, if (directory) PICK_DIR_RESULT_CODE else PICK_FILE_RESULT_CODE)
+    }
+
+    private fun handlePickResult(directory: Boolean, data: Intent?) {
+        val id = pendingPickId
+        pendingPickId = null
+        if (id == null) return
+
+        val uri = data?.data
+        if (uri == null) {
+            notifyPicked(id, null)
+            return
+        }
+
+        runCatching {
+            contentResolver.takePersistableUriPermission(
+                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        }
+        pickUris[id] = uri
+        pickIsDirectory[id] = directory
+        clearPickCache()
+        notifyPicked(id, "$PICK_PREFIX/$id")
+    }
+
+    /** 通过页面全局回调把结果交回 JS 侧挂起的 Promise */
+    private fun notifyPicked(id: String, path: String?) {
+        val arg = if (path == null) "null" else "'$path'"
+        val js = "window.__gdOnPicked && window.__gdOnPicked('$id', $arg)"
+        webView.post { webView.evaluateJavascript(js, null) }
+    }
+
+    private fun isPickPath(rawPath: String): Boolean =
+        rawPath.replace('\\', '/').trimStart('/').startsWith("$PICK_PREFIX/")
+
+    /** SAF 选中内容的一项缓存记录，避免反复向 ContentResolver 查询 */
+    private data class PickEntry(
+        val uri: Uri,
+        val name: String,
+        val isDir: Boolean,
+        val size: Long,
+        val mtime: Long,
+        val mime: String?
+    )
+
+    // 缓存键为 "<id>:<相对路径>"。目录导入时游戏会对每个文件调用 lstat，
+    // 若每次都从根 URI 逐级查找子项，查询次数是"文件数 × 深度"，会卡很久。
+    // 这里按目录一次性批量查询子项，并把元数据缓存下来。
+    private val pickEntries = mutableMapOf<String, PickEntry>()
+    private val pickChildrenCache = mutableMapOf<String, List<PickEntry>>()
+
+    private fun clearPickCache() {
+        pickEntries.clear()
+        pickChildrenCache.clear()
+    }
+
+    private fun pickPathOf(rawPath: String): Pair<String, String>? {
+        val parts = rawPath.replace('\\', '/').trimStart('/').split('/')
+        if (parts.size < 2 || parts[0] != PICK_PREFIX) return null
+        val id = parts[1]
+        if (id.isEmpty()) return null
+        val path = parts.drop(2).filter { it.isNotEmpty() }.joinToString("/")
+        return id to path
+    }
+
+    private fun pickRootEntry(id: String): PickEntry? {
+        val uri = pickUris[id] ?: return null
+        val isDir = pickIsDirectory[id] == true
+        return PickEntry(uri, "", isDir, 0L, 0L, runCatching { contentResolver.getType(uri) }.getOrNull())
+    }
+
+    /** 列出某目录的直接子项，每个目录只查询一次，结果写入缓存 */
+    private fun pickChildren(id: String, path: String): List<PickEntry> {
+        val cacheKey = "$id:$path"
+        pickChildrenCache[cacheKey]?.let { return it }
+
+        val parent = if (path.isEmpty()) pickRootEntry(id) else pickEntries[cacheKey]
+        if (parent == null || !parent.isDir) return emptyList()
+        val treeUri = pickUris[id] ?: return emptyList()
+
+        val docId = runCatching {
+            if (parent.uri == treeUri) DocumentsContract.getTreeDocumentId(treeUri)
+            else DocumentsContract.getDocumentId(parent.uri)
+        }.getOrNull() ?: return emptyList()
+
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+        val result = mutableListOf<PickEntry>()
+        runCatching {
+            contentResolver.query(
+                childrenUri,
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                    DocumentsContract.Document.COLUMN_SIZE,
+                    DocumentsContract.Document.COLUMN_LAST_MODIFIED
+                ), null, null, null
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val childDocId = cursor.getString(0) ?: continue
+                    val name = cursor.getString(1) ?: continue
+                    val mime = cursor.getString(2)
+                    val size = if (cursor.isNull(3)) 0L else cursor.getLong(3)
+                    val mtime = if (cursor.isNull(4)) 0L else cursor.getLong(4)
+                    val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childDocId)
+                    val childPath = if (path.isEmpty()) name else "$path/$name"
+                    val entry = PickEntry(
+                        childUri, name,
+                        mime == DocumentsContract.Document.MIME_TYPE_DIR,
+                        size, mtime, mime
+                    )
+                    pickEntries["$id:$childPath"] = entry
+                    result.add(entry)
+                }
+            }
+        }
+        pickChildrenCache[cacheKey] = result
+        return result
+    }
+
+    /** 把 gd-pick/<id>[/sub/path] 解析为缓存项；逐级加载目录时每层最多查询一次 */
+    private fun pickEntryOf(rawPath: String): PickEntry? {
+        val (id, path) = pickPathOf(rawPath) ?: return null
+        if (path.isEmpty()) return pickRootEntry(id)
+
+        pickEntries["$id:$path"]?.let { return it }
+
+        var current = ""
+        for (segment in path.split('/')) {
+            pickChildren(id, current)
+            current = if (current.isEmpty()) segment else "$current/$segment"
+            pickEntries["$id:$current"] ?: return null
+        }
+        return pickEntries["$id:$current"]
+    }
+
+    private fun pickReadDirJson(rawPath: String): String {
+        val (id, path) = pickPathOf(rawPath) ?: return "[]"
+        val entries = JSONArray()
+        pickChildren(id, path).forEach { child ->
+            entries.put(JSONObject().apply {
+                put("name", child.name)
+                put("isFile", !child.isDir)
+                put("isDirectory", child.isDir)
+                put("isSymlink", false)
+            })
+        }
+        return entries.toString()
+    }
+
+    private fun pickStatJson(rawPath: String): String? {
+        val entry = pickEntryOf(rawPath) ?: return null
+        val modified = entry.mtime.takeIf { it > 0 } ?: 0L
+        return JSONObject().apply {
+            put("isFile", !entry.isDir)
+            put("isDirectory", entry.isDir)
+            put("isSymlink", false)
+            put("size", entry.size)
+            put("mtime", modified)
+            put("atime", modified)
+            put("birthtime", modified)
+            put("readonly", false)
+            put("fileAttributes", 0)
+            put("dev", 0)
+            put("ino", 0)
+            put("mode", 0)
+            put("nlink", 0)
+            put("uid", 0)
+            put("gid", 0)
+            put("rdev", 0)
+            put("blksize", 0)
+            put("blocks", 0)
+        }.toString()
+    }
+
+    /** shouldInterceptRequest 用：把 /gd-pick/<id>/... 交给 ContentResolver 流式返回 */
+    private fun openPickResource(path: String): WebResourceResponse? {
+        val entry = pickEntryOf(path.trimStart('/'))
+        if (entry == null || entry.isDir) return null
+        val stream = runCatching { contentResolver.openInputStream(entry.uri) }.getOrNull() ?: return null
+        return WebResourceResponse(entry.mime ?: "application/octet-stream", null, stream)
+    }
 
     /**
      * 把 gp-next 相对路径解析为 filesDir 下的真实文件。

@@ -27,6 +27,132 @@
     var TAG = '[gd-next-shim]';
     var ORIGIN = 'https://appassets.androidplatform.net/';
 
+    // 导出占位路径。新版游戏（data-store）不再走 window.__TAURI__，而是直接调用
+    // plugin:dialog|save 取得路径、再 plugin:fs|write_text_file 写入：
+    //   let o = await save({ defaultPath, filters });
+    //   o ? await writeTextFile(o, content) : toast('已取消');
+    // 真实路径要等用户选，无法同步返回，故先给占位路径，写入时再转交原生弹 SAF。
+    var EXPORT_PREFIX = 'gd-export://';
+
+    // ── 导入（SAF 选择）──
+    // gp-next 的「导入 zip / 导入文件夹」调用 plugin:dialog|open，需要返回路径字符串，
+    // 而选择过程是异步的。这里挂起 Promise，由原生在 onActivityResult 后通过
+    // window.__gdOnPicked(id, path) 回调；path 形如 gd-pick/<id>，其读取由原生
+    // 的 fs 桥和 shouldInterceptRequest 转成 ContentResolver，无需复制文件。
+    var pickSeq = 0;
+    var pickResolvers = {};
+
+    // ── 已安装 mod 快照（新版 pack-install-store 的自定义命令）──
+    // 这些命令在 Tauri 桌面端由原生插件实现，浏览器 polyfill 里没有。
+    // 缺少时会静默返回 null：安装"成功"但没写文件，重启后校验失败。
+    // 存储布局：gp-next/installed/<digest>/<包内相对路径>
+    var INSTALLED_ROOT = 'gp-next/installed';
+
+    function installedDir(digest) {
+        return INSTALLED_ROOT + '/' + digest;
+    }
+
+    /** 递归列出已安装包内的文件，返回 [{ path, length }] */
+    function listInstalledFiles(rootRel) {
+        var out = [];
+        var stack = [''];
+        while (stack.length) {
+            var sub = stack.pop();
+            var rel = sub ? rootRel + '/' + sub : rootRel;
+            var entries;
+            try {
+                entries = JSON.parse(bridge.fsReadDir(rel) || '[]');
+            } catch (e) {
+                continue;
+            }
+            for (var i = 0; i < entries.length; i++) {
+                var entry = entries[i];
+                var child = sub ? sub + '/' + entry.name : entry.name;
+                if (entry.isDirectory) {
+                    stack.push(child);
+                } else {
+                    var size = 0;
+                    try {
+                        var stat = JSON.parse(bridge.fsStat(rel + '/' + entry.name) || 'null');
+                        if (stat && stat.size > 0) size = stat.size;
+                    } catch (e2) { /* 大小未知时用 0 */ }
+                    out.push({ path: child, length: size });
+                }
+            }
+        }
+        return out;
+    }
+
+    function installedFileUrl(digest, path) {
+        return ORIGIN + installedDir(digest) + '/' + path;
+    }
+
+    function readInstalledFile(digest, path) {
+        return fetch(installedFileUrl(digest, path)).then(function (r) {
+            if (!r.ok) throw new Error('installed file not found: ' + path);
+            return r.arrayBuffer();
+        });
+    }
+
+    window.__gdOnPicked = function (id, path) {
+        var resolve = pickResolvers[id];
+        if (!resolve) return;
+        delete pickResolvers[id];
+        resolve(path || null);
+    };
+
+    // ── 导出（blob URL 路径）──
+    // 新版游戏（SettingWindow.createExportElement）的写法和旧版不同：
+    //   const blob = new Blob([JSON.stringify(data, null, '\t')], {type:'application/json'});
+    //   const a = document.createElement('a');
+    //   a.download = 'Meow(v0.17.0).json';
+    //   a.href = URL.createObjectURL(blob);
+    //   a.click();
+    //   URL.revokeObjectURL(a.href);      // 紧接着就释放
+    //
+    // WebView 的 DownloadListener 只处理 data:，blob: 无法从原生侧读取内容。
+    // 因此在这里缓存 Blob，并在 click 时读出文本转交原生，阻止浏览器默认下载。
+    var blobStore = new Map();
+
+    (function () {
+        var origCreate = URL.createObjectURL;
+        if (origCreate) {
+            URL.createObjectURL = function (blob) {
+                var url = origCreate.call(URL, blob);
+                try { blobStore.set(url, blob); } catch (e) { /* 忽略 */ }
+                return url;
+            };
+        }
+
+        var origRevoke = URL.revokeObjectURL;
+        if (origRevoke) {
+            // 游戏在 click 后立即 revoke，而内容读取是异步的；延后释放避免读取失败
+            URL.revokeObjectURL = function (url) {
+                setTimeout(function () {
+                    try { blobStore.delete(url); origRevoke.call(URL, url); } catch (e) { /* 忽略 */ }
+                }, 60000);
+            };
+        }
+
+        var origClick = HTMLAnchorElement.prototype.click;
+        HTMLAnchorElement.prototype.click = function () {
+            var href = this.href || '';
+            if (this.download && href.indexOf('blob:') === 0) {
+                var blob = blobStore.get(href);
+                if (blob) {
+                    var name = this.download;
+                    blob.text().then(function (text) {
+                        bridge.exportText(name, text);
+                    }, function (e) {
+                        console.warn(TAG, '[export] blob read failed:', e);
+                    });
+                    return; // 阻止默认下载，改由原生弹 SAF
+                }
+            }
+            return origClick.apply(this, arguments);
+        };
+    })();
+
     // ── 全屏与导出文件名 ──
     // 以下两项在 WebView 下必须由原生接管：
     // - 全屏：polyfill 将 plugin:window|set_fullscreen 实现为空函数，且 WebView 对非 video
@@ -248,6 +374,13 @@
                 var path = headers.path ? decodeURIComponent(headers.path) : (args && args.path);
                 if (!path) throw new Error('write_text_file requires a path');
 
+                // 命中导出占位路径：不落盘，转交原生弹 SAF
+                if (path.indexOf(EXPORT_PREFIX) === 0) {
+                    var exportName = decodeURIComponent(path.substring(EXPORT_PREFIX.length));
+                    bridge.exportText(exportName, bodyToText(body));
+                    return Promise.resolve(null);
+                }
+
                 if (!bridge.fsWriteText(relPath(path), bodyToText(body))) {
                     throw new Error('write_text_file failed: ' + path);
                 }
@@ -299,6 +432,90 @@
                 var isFs = false;
                 try { isFs = !!bridge.isFullscreen(); } catch (e) { /* 桥不可用时保持 false */ }
                 return Promise.resolve(isFs);
+            }
+
+            // ── 已安装包快照（自定义命令，见文件上方的说明）──
+            if (name === 'gp_next_install_pack') {
+                var packDigest = String((args && args.digest) || '');
+                var packFiles = (args && args.files) || [];
+                if (!packDigest) throw new Error('gp_next_install_pack: missing digest');
+                var base = installedDir(packDigest);
+                // 空快照（patches/edits 的占位）也必须建目录，否则重启后 exists=false
+                bridge.fsMkdir(base);
+                for (var pi = 0; pi < packFiles.length; pi++) {
+                    var pf = packFiles[pi];
+                    if (!pf || !pf.path) continue;
+                    if (!bridge.fsWriteBytes(base + '/' + pf.path, pf.base64 || '')) {
+                        throw new Error('gp_next_install_pack failed: ' + pf.path);
+                    }
+                }
+                return Promise.resolve(false); // reused = false
+            }
+
+            if (name === 'gp_next_read_package_index') {
+                var idxDigest = String((args && args.digest) || '');
+                var idxDir = installedDir(idxDigest);
+                var idxExists = !!idxDigest && bridge.fsExists(idxDir);
+                if (!idxExists) {
+                    // patches/edits 的空快照可能因为旧版本未建目录而缺失。
+                    // 这里补建空目录并按空快照返回，避免 preparation 卡在 missing。
+                    if (idxDigest) {
+                        bridge.fsMkdir(idxDir);
+                        return Promise.resolve({
+                            index: { digest: idxDigest, files: [] },
+                            eager: []
+                        });
+                    }
+                    return Promise.resolve(null);
+                }
+                // 返回值必须是 { index, eager }：pack-install-store 直接解构这两个字段，
+                // 缺少 eager 会在 `for (const e of eager)` 处抛错并被包装成 INSTALL_CORRUPT
+                return Promise.resolve({
+                    index: { digest: idxDigest, files: listInstalledFiles(idxDir) },
+                    eager: []
+                });
+            }
+
+            if (name === 'gp_next_read_package_file') {
+                var rfDigest = String((args && args.digest) || '');
+                var rfPath = (args && (args.path || args.file || args.name)) || '';
+                if (!rfDigest || !rfPath) return Promise.resolve(null);
+                return readInstalledFile(rfDigest, rfPath);
+            }
+
+            if (name === 'gp_next_read_installed_pack') {
+                var ripDigest = String((args && args.digest) || '');
+                var ripDir = installedDir(ripDigest);
+                if (!ripDigest || !bridge.fsExists(ripDir)) return Promise.resolve(null);
+                var ripFiles = listInstalledFiles(ripDir);
+                return Promise.all(ripFiles.map(function (f) {
+                    return readInstalledFile(ripDigest, f.path).then(function (buf) {
+                        return { path: f.path, base64: bytesToBase64(new Uint8Array(buf)) };
+                    });
+                }));
+            }
+
+            // gp-next 的导入入口
+            if (name === 'plugin:dialog|open') {
+                var openOpts = (args && args.options) || {};
+                var pickId = 'p' + (++pickSeq);
+                return new Promise(function (resolve) {
+                    pickResolvers[pickId] = resolve;
+                    try {
+                        bridge.pickPath(!!openOpts.directory, !!openOpts.multiple, pickId);
+                    } catch (e) {
+                        delete pickResolvers[pickId];
+                        resolve(null);
+                    }
+                });
+            }
+
+            // 新版游戏的导出入口（旧版走 __TAURI__.dialog，见 tauri-polyfill.js）
+            if (name === 'plugin:dialog|save') {
+                var saveOpts = (args && args.options) || {};
+                var defaultPath = saveOpts.defaultPath || 'download.json';
+                var saveName = String(defaultPath).split(/[\\/]/).pop();
+                return Promise.resolve(EXPORT_PREFIX + encodeURIComponent(saveName));
             }
 
 
